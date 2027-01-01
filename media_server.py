@@ -11,9 +11,11 @@ Home media server: share a folder and play its movies and music in any browser.
 Needs Python 3.7 or newer. Nothing else to install.
 Optional: with ffmpeg installed, films and songs get pictures by themselves. Without it,
 put a picture next to the film (Film.jpg) or in the folder (folder.jpg, poster.jpg, cover.jpg).
+ffmpeg is also what lets you choose the audio language of a film in most browsers.
 Use it on your home Wi-Fi. Do not open its port to the internet: traffic is plain HTTP.
 """
 import argparse
+import atexit
 import hashlib
 import hmac
 import json
@@ -36,6 +38,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".media_server.json")
 PROGRESS_FILE = os.path.join(os.path.expanduser("~"), ".media_server_progress.json")
 THUMB_DIR = os.path.join(os.path.expanduser("~"), ".media_server_thumbs")
+AUDIO_DIR = os.path.join(os.path.expanduser("~"), ".media_server_audio")
+AUDIO_LIMIT = 20 * 1024 ** 3  # space for films prepared in another language: 20 GB
 CHUNK = 256 * 1024
 LIBRARY_SECONDS = 20          # how long to reuse the last scan of the folder
 MAX_TRIES, LOCK_SECONDS = 5, 60
@@ -62,6 +66,24 @@ def find_ffmpeg():
 
 
 FFMPEG = find_ffmpeg()
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)     # no black boxes popping up on Windows
+
+
+def find_ffprobe():
+    """ffprobe comes with ffmpeg and tells what is inside a film."""
+    beside = FFMPEG and os.path.join(os.path.dirname(FFMPEG), "ffprobe" + os.path.splitext(FFMPEG)[1])
+    return beside if beside and os.path.isfile(beside) else shutil.which("ffprobe")
+
+
+FFPROBE = find_ffprobe()
+LANGUAGES = {
+    "asm": "Assamese", "ben": "Bengali", "bho": "Bhojpuri", "eng": "English", "guj": "Gujarati",
+    "hin": "Hindi", "kan": "Kannada", "mal": "Malayalam", "mar": "Marathi", "nep": "Nepali",
+    "ori": "Odia", "pan": "Punjabi", "san": "Sanskrit", "tam": "Tamil", "tel": "Telugu", "urd": "Urdu",
+    "ara": "Arabic", "chi": "Chinese", "zho": "Chinese", "dut": "Dutch", "nld": "Dutch", "fre": "French",
+    "fra": "French", "ger": "German", "deu": "German", "ind": "Indonesian", "ita": "Italian",
+    "jpn": "Japanese", "kor": "Korean", "pol": "Polish", "por": "Portuguese", "rus": "Russian",
+    "spa": "Spanish", "tha": "Thai", "tur": "Turkish", "vie": "Vietnamese"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -250,7 +272,7 @@ def thumbnail(full):
                             "scale=480:-2:force_original_aspect_ratio=decrease", "-q:v", "4", temp]
                 try:
                     subprocess.run(command, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                   creationflags=NO_WINDOW)
                 except (OSError, subprocess.TimeoutExpired):
                     break
                 if os.path.exists(temp) and os.path.getsize(temp):
@@ -260,6 +282,144 @@ def thumbnail(full):
             else:
                 open(target, "wb").close()     # an empty file means: no picture, do not try again
     return target if os.path.getsize(target) else None
+
+
+def look_inside(full):
+    """What ffprobe says about a film: its video stream, its audio tracks and its length."""
+    try:
+        done = subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json",
+                               "file:" + full], timeout=30, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        data = json.loads(done.stdout.decode("utf-8", "replace"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    video, tracks, names = None, [], {}
+    for stream in data.get("streams", []):
+        tags = {k.lower(): v for k, v in stream.get("tags", {}).items()}
+        if stream.get("codec_type") == "video" and video is None:
+            if not stream.get("disposition", {}).get("attached_pic"):      # a cover picture is not the film
+                video = {"index": stream["index"], "codec": stream.get("codec_name", "")}
+        elif stream.get("codec_type") == "audio":
+            code = tags.get("language", "").lower()
+            name = LANGUAGES.get(code) or (code.upper() if code not in ("", "und") else "")
+            title = tags.get("title", "").strip()
+            if title and title.lower() != name.lower():
+                name = name + " (" + title + ")" if name else title
+            name = name or "Audio %d" % (len(tracks) + 1)
+            names[name] = names.get(name, 0) + 1
+            if names[name] > 1:
+                name += " %d" % names[name]
+            tracks.append({"index": stream["index"], "codec": stream.get("codec_name", ""), "name": name})
+    try:
+        length = float(data.get("format", {}).get("duration", 0))
+    except ValueError:
+        length = 0
+    return {"video": video, "tracks": tracks, "length": length}
+
+
+class Languages:
+    """Makes a copy of a film that holds only the audio track you chose.
+
+    Most browsers play the first track and cannot switch. The picture is copied as it is, so
+    this is far quicker than converting the film. One copy is made at a time."""
+    def __init__(self):
+        self.lock, self.turn, self.jobs, self.running = threading.Lock(), threading.Lock(), {}, None
+        atexit.register(self.stop)
+
+    def target(self, full, film, track):
+        info = os.stat(full)
+        key = "%s|%d|%d|%d" % (full, info.st_mtime, info.st_size, track["index"])
+        webm = film["video"]["codec"] == "vp8" or full.lower().endswith(".webm")
+        return os.path.join(AUDIO_DIR, hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
+                            + (".webm" if webm else ".mp4"))
+
+    def prepare(self, full, index):
+        """Start making the copy, or say how far it is. Ask again until it is ready."""
+        film = look_inside(full) if FFPROBE and FFMPEG else None
+        track = next((t for t in film["tracks"] if t["index"] == index), None) if film else None
+        if not track or not film["video"]:
+            return {"error": "The server could not read this film's audio tracks"}
+        if film["video"]["codec"] not in ("h264", "hevc", "vp8", "vp9", "av1"):
+            return {"error": "Browsers cannot play this film's type of video. Use the VLC button"}
+        target = self.target(full, film, track)
+        with self.lock:
+            if os.path.exists(target):
+                self.jobs.pop(target, None)
+                os.utime(target)          # used just now, so it is the last to be cleared away
+                return {"ready": os.path.basename(target)}
+            job = self.jobs.get(target)
+            if job and "error" in job:
+                return self.jobs.pop(target)
+            if not job:
+                job = self.jobs[target] = {"percent": 0}
+                threading.Thread(target=self.make, args=(full, film, track, target, job), daemon=True).start()
+            return dict(job)
+
+    def make(self, full, film, track, target, job):
+        part = target + ".part"
+        try:
+            with self.turn:
+                os.makedirs(AUDIO_DIR, mode=0o700, exist_ok=True)
+                need = os.path.getsize(full)
+                self.tidy(need)
+                if shutil.disk_usage(AUDIO_DIR).free < need + 500 * 1024 * 1024:
+                    job["error"] = "Not enough free space on the server to prepare this language"
+                    return
+                webm = target.endswith(".webm")
+                keep = track["codec"] in (("opus", "vorbis") if webm else ("aac",))
+                sound = ["copy"] if keep else ["libopus" if webm else "aac", "-b:a", "192k", "-ac", "2"]
+                command = [FFMPEG, "-v", "error", "-nostdin", "-y", "-i", "file:" + full,
+                           "-map", "0:%d" % film["video"]["index"], "-map", "0:%d" % track["index"],
+                           "-c:v", "copy", "-c:a"] + sound + ["-map_chapters", "-1"]
+                if film["video"]["codec"] == "hevc":
+                    command += ["-tag:v", "hvc1"]                  # the name Apple devices expect
+                command += ["-progress", "pipe:1", "-f", "webm" if webm else "mp4", "file:" + part]
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      creationflags=NO_WINDOW) as run:
+                    self.running = run
+                    for line in run.stdout:
+                        found = re.match(rb"out_time_ms=(\d+)", line)      # really microseconds
+                        if found and film["length"]:
+                            job["percent"] = min(99, int(int(found.group(1)) / 1e4 / film["length"]))
+                self.running = None
+                if run.returncode != 0:
+                    job["error"] = "The server could not prepare this language. Use the VLC button"
+                    return
+                with self.lock:
+                    os.replace(part, target)
+                    self.jobs.pop(target, None)
+        except OSError:
+            job["error"] = "The server could not prepare this language"
+        finally:
+            if os.path.exists(part):
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+
+    def tidy(self, need):
+        """Clear away unfinished copies, then the ones not used for longest, to stay within the limit."""
+        copies = []
+        for name in os.listdir(AUDIO_DIR):
+            full = os.path.join(AUDIO_DIR, name)
+            if name.endswith(".part"):
+                os.remove(full)
+            else:
+                info = os.stat(full)
+                copies.append((info.st_mtime, info.st_size, full))
+        total = sum(c[1] for c in copies) + need
+        for _, size, full in sorted(copies):
+            if total <= AUDIO_LIMIT:
+                break
+            try:
+                os.remove(full)
+                total -= size
+            except OSError:
+                pass                      # Windows keeps a file that is being watched
+
+    def stop(self):
+        if self.running:
+            self.running.kill()
 
 
 def srt_to_vtt(data):
@@ -326,6 +486,7 @@ class Handler(BaseHTTPRequestHandler):
     lock = threading.Lock()
     library = Library()
     progress = Progress()
+    languages = Languages()
 
     def log_message(self, fmt, *args):
         pass
@@ -398,6 +559,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_thumb(path[7:])
         if path.startswith("/file/"):
             return self.send_file(path[6:], "download" in query)
+        if path == "/api/tracks":
+            full = safe_path(self.root, query.get("path", [""])[0])
+            if not full or not os.path.isfile(full):
+                return self.json({"error": "Not found"}, 404)
+            film = look_inside(full) if FFMPEG and FFPROBE else None
+            return self.json({"tool": bool(FFMPEG and FFPROBE), "tracks": film["tracks"] if film else []})
+        if path.startswith("/audio/"):
+            if not re.match(r"^/audio/[0-9a-f]{64}\.(mp4|webm)$", path):
+                return self.json({"error": "Not found"}, 404)
+            return self.stream(os.path.join(AUDIO_DIR, path[7:]), False)
         if path.startswith("/subs/"):
             full = safe_path(self.root, path[6:])
             if not full or not full.lower().endswith(SUBS) or not os.path.isfile(full):
@@ -445,6 +616,10 @@ class Handler(BaseHTTPRequestHandler):
         full = safe_path(self.root, rel)
         if not full or not os.path.isfile(full):
             return self.json({"error": "Not found"}, 404)
+        self.stream(full, download)
+
+    def stream(self, full, download):
+        """Send a file, or the part of it that the browser asks for."""
         try:
             f = open(full, "rb")
         except OSError:
@@ -525,6 +700,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.refuse(400, "Bad request")
             self.progress.set(os.path.join(self.root, *[p for p in film.split("/") if p]), at, length)
             return self.json({"ok": True})
+        if path == "/api/audio":
+            if not self.signed_in({}):
+                return self.refuse(401, "Enter the PIN")
+            try:
+                data = self.body(20000)
+                full, index = safe_path(self.root, str(data["path"])), int(data["index"])
+            except (ValueError, KeyError, TypeError, OverflowError):
+                return self.refuse(400, "Bad request")
+            if not full or not os.path.isfile(full):
+                return self.refuse(404, "Not found")
+            try:
+                return self.json(self.languages.prepare(full, index))
+            except OSError:
+                return self.json({"error": "The server could not prepare this language"})
         if path != "/api/login":
             return self.refuse(404, "Not found")
         who, now = self.client_address[0], time.time()
@@ -743,6 +932,7 @@ time{color:var(--soft);font-size:.9rem;white-space:nowrap;font-variant-numeric:t
 .keysrow .ic{margin:0 .3rem}
 .keysrow .big{width:4rem;height:4rem}
 .keysrow .big svg{width:2.2rem;height:2.2rem}
+@media(max-width:480px){.keysrow{justify-content:space-between}.keysrow .ic{margin:0;width:2.7rem}.keysrow .big{width:3.6rem;height:3.6rem}}
 #sound{display:none;align-items:center;width:9rem}
 @media(min-width:760px) and (hover:hover){#sound{display:flex}}
 .tv #sound{display:none}
@@ -753,6 +943,11 @@ video::cue{background:rgba(0,0,0,.6);color:#fff}
 .tv video::cue{font-size:2.2rem}
 .box{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:26rem;max-width:90%;background:var(--panel);border-radius:.8rem;padding:1.4rem;text-align:center;z-index:2}
 .box p{margin:0 0 1rem;overflow-wrap:anywhere}
+#langs{max-height:80%;overflow:auto}
+#langs h2{margin:0 0 .8rem}
+#langs .btn{display:flex;width:100%;margin:0 0 .5rem;min-height:3.1rem;white-space:normal;padding:.4rem 1rem}
+#langs .btn.on{background:var(--hot);color:var(--ink)}
+#toast{position:absolute;left:50%;top:5rem;transform:translateX(-50%);max-width:90%;background:var(--panel);border-radius:.6rem;padding:.6rem 1rem;text-align:center;z-index:1}
 </style>
 </head>
 <body>
@@ -795,6 +990,7 @@ video::cue{background:rgba(0,0,0,.6);color:#fff}
   <div class="over" id="cbot">
     <div class="seek"><time id="fnow">0:00</time><input type="range" id="fseek" min="0" max="1000" value="0" aria-label="Position in film"><time id="fend">0:00</time></div>
     <div class="keysrow">
+      <button class="ic" id="lang" aria-label="Audio language"></button>
       <button class="ic" id="subs" aria-label="Subtitles"></button>
       <button class="ic" id="rew" aria-label="Back 10 seconds"></button>
       <button class="ic big round" id="fplay" aria-label="Play or pause"></button>
@@ -804,6 +1000,8 @@ video::cue{background:rgba(0,0,0,.6);color:#fff}
       <div id="sound"><button class="ic" id="mute" aria-label="Mute"></button><input type="range" id="vol" min="0" max="100" value="100" aria-label="Volume"></div>
     </div>
   </div>
+  <div id="toast" role="status" hidden></div>
+  <div class="box" id="langs" role="dialog" aria-label="Audio language" hidden></div>
   <div class="box" id="trouble" role="alert" hidden></div>
   <div class="box" id="upnext" hidden><p id="uptext"></p><button class="btn main" id="upgo">Play now</button><button class="btn" id="upno">Cancel</button></div>
 </section>
@@ -826,6 +1024,7 @@ var ICON = {
   get:'M11 3h2v9.2l3.3-3.3 1.4 1.4L12 16l-5.7-5.7 1.4-1.4 3.3 3.3zM4 18h16v2H4z',
   up:'M11 16h2V6.8l3.3 3.3 1.4-1.4L12 3 6.3 8.7l1.4 1.4L11 6.8zM4 18h16v2H4z',
   rew:'M12 5V1L6 6l6 5V7a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8z', fwd:'M12 5V1l6 5-6 5V7a6 6 0 1 0 6 6h2a8 8 0 1 1-8-8z',
+  lang:'M4 4h16v12H9l-5 4zM7 7.5v2h10v-2zm0 3.5v2h7v-2z',
   subs:'M2 4h20v14H8l-4 4v-4H2zm3 5v2h8V9zm10 0v2h4V9zM5 13v2h4v-2zm6 0v2h8v-2z',
   full:'M4 4h6v2H6v4H4zm10 0h6v6h-2V6h-4zM4 14h2v4h4v2H4zm14 0h2v6h-6v-2h4z',
   sound:'M3 9h4l5-5v16l-5-5H3zm11.5-1.5a6 6 0 0 1 0 9zm0-4a9.5 9.5 0 0 1 0 17v-2a7.5 7.5 0 0 0 0-13z',
@@ -1114,7 +1313,7 @@ var lastSearch = '';
 
 /* ---------- music ---------- */
 var audio = $('audio'), queue = [], at = -1;
-[['prev','prev'],['mplay','play'],['next','next'],['stop','close'],['back','back'],['save','get'],['subs','subs'],['rew','rew'],['fplay','play'],['fwd','fwd'],['fnext','next'],['full','full'],['mute','sound']]
+[['prev','prev'],['mplay','play'],['next','next'],['stop','close'],['back','back'],['save','get'],['lang','lang'],['subs','subs'],['rew','rew'],['fplay','play'],['fwd','fwd'],['fnext','next'],['full','full'],['mute','sound']]
   .forEach(function(p){ setIcon($(p[0]), p[1]); });
 function setRange(r, now, len){
   var f = len ? now / len : 0; if (!r.held) r.value = f * 1000;
@@ -1161,7 +1360,7 @@ function openScreen(it, list){
   if (isNew) { history.pushState({player:1}, ''); if (tv) fullscreen(true); }
 }
 function clearStage(){
-  clearInterval(count_); $('upnext').hidden = $('trouble').hidden = true;
+  clearInterval(count_); $('upnext').hidden = $('trouble').hidden = $('langs').hidden = true; clearTimeout(asking); toast('');
   if (film) { tell(true); film.onerror = film.onpause = null; film.pause(); film.removeAttribute('src'); film.load(); film = null; }
   $('stage').textContent = '';
 }
@@ -1179,16 +1378,90 @@ function openFilm(it, list){
   (it.subs || []).forEach(function(s, i){ v.append(el('track', {kind:'subtitles', src:'/subs/' + enc(s), default:i === 0, label:String(i + 1)})); });
   $('subs').hidden = !(it.subs || []).length; $('fnext').hidden = !list_[list_.indexOf(it) + 1];
   $('full').hidden = tv; setRange($('fseek'), 0, 0); $('fnow').textContent = $('fend').textContent = '0:00';
-  var from = lib.progress[it.path];
-  v.onloadedmetadata = function(){ if (from && from[0] < v.duration - 15) v.currentTime = from[0]; if (!v.videoWidth) trouble(); };
+  var from = lib.progress[it.path]; startAt = from ? from[0] : 0; version = null; tracks = null; $('lang').hidden = true;
+  v.onloadedmetadata = function(){
+    if (startAt && startAt < v.duration - (version ? 1 : 15)) v.currentTime = startAt;
+    if (!v.videoWidth) return v.onerror(); findLanguages(v, it);
+  };
   v.ontimeupdate = function(){
     setRange($('fseek'), v.currentTime, v.duration); $('fnow').textContent = clock(v.currentTime); $('fend').textContent = clock(v.duration);
     if (Math.abs(v.currentTime - sent) > 10) tell();
   };
   v.onplay = v.onpause = function(){ setIcon($('fplay'), v.paused ? 'play' : 'pause'); if (v.paused) tell(); wake(); };
-  v.onended = ended; v.onerror = trouble; v.src = fileURL(it.path);
+  v.onended = ended; v.onerror = function(){ if (version) { toast('This device cannot play that version, so here is the original.', 6); useVersion(null); } else trouble(); };
+  v.src = fileURL(it.path);
   $('stage').append(v); var p = v.play(); if (p) p.catch(function(){}); wake(); $('fplay').focus();
 }
+/* Audio language. Some browsers (Safari, some TVs) can switch tracks themselves. For the others the
+   server makes a copy of the film with the chosen track; the film plays on until the copy is ready. */
+var version = null, tracks = null, startAt = 0, asking = 0, toastTimer;
+function toast(text, seconds){
+  clearTimeout(toastTimer); $('toast').textContent = text; $('toast').hidden = !text;
+  if (seconds) toastTimer = setTimeout(function(){ toast(''); }, seconds * 1000);
+}
+function favourite(it){ return 'language:' + dirOf(it.path); }          // remembered per folder, so a whole series follows
+function findLanguages(v, it){
+  if (tracks) return; tracks = [];
+  var own = v.audioTracks, i, wanted = store.get(favourite(it));
+  if (own && own.length > 1) {
+    for (i = 0; i < own.length; i++) tracks.push({own:own[i], name:languageName(own[i], i)});
+    $('lang').hidden = false; pickWanted(); return;
+  }
+  api('/api/tracks?path=' + encodeURIComponent(it.path)).then(function(d){
+    if (film !== v) return;
+    tracks = d.tracks;
+    var silent = tracks.length === 1 && !/^(aac|mp3|opus|vorbis|flac|pcm.*)$/.test(tracks[0].codec);   // e.g. Dolby: often no sound
+    $('lang').hidden = d.tool && tracks.length < 2 && !silent; noTool = !d.tool; if (tracks.length > 1) pickWanted();
+  }).catch(function(){});
+  function pickWanted(){ tracks.forEach(function(t){ if (wanted && t.name === wanted) { wanted = null; chooseLanguage(t); } }); }
+}
+var noTool = false;
+function languageName(t, i){
+  var name = ''; try { name = t.language && t.language !== 'und' ? new Intl.DisplayNames(['en'], {type:'language'}).of(t.language) : ''; } catch(e) { name = t.language; }
+  name = name || t.label || 'Audio ' + (i + 1);
+  return tracks.some(function(o){ return o.name === name; }) ? name + ' ' + (i + 1) : name;
+}
+function chooseLanguage(t){
+  clearTimeout(asking); toast(''); closeLanguages();
+  if (t && t.own) {
+    tracks.forEach(function(o){ o.own.enabled = o === t; }); store.set(favourite(shown), t.name); return;
+  }
+  store.set(favourite(shown), t ? t.name : '');
+  if (!t) { if (version) useVersion(null); return; }
+  if (version && version.name === t.name) return;
+  var v = film, it = shown;
+  (function ask(){
+    api('/api/audio', {method:'POST', body:JSON.stringify({path:it.path, index:t.index})}).then(function(d){
+      if (film !== v) return;
+      if (d.error) return toast(d.error + '.', 8);
+      if (d.ready) { toast(t.name, 3); return useVersion({name:t.name, url:'/audio/' + d.ready}); }
+      toast('Preparing ' + t.name + ': ' + d.percent + '%. Keep watching, it will switch by itself.'); asking = setTimeout(ask, 1000);
+    }).catch(function(e){ if (film === v) toast(e.message, 8); });
+  })();
+}
+function useVersion(next){          // change the file under the player, and carry on at the same moment
+  var v = film, was = v.paused && !v.error && !v.ended, modes = [], i;
+  for (i = 0; i < v.textTracks.length; i++) modes.push(v.textTracks[i].mode);
+  startAt = v.currentTime || startAt; version = next; v.src = next ? next.url : fileURL(shown.path);
+  v.addEventListener('loadeddata', function back(){
+    v.removeEventListener('loadeddata', back); modes.forEach(function(m, n){ v.textTracks[n].mode = m; });
+  });
+  if (!was) { var p = v.play(); if (p) p.catch(function(){}); }
+}
+function openLanguages(){
+  var box = $('langs'), native = tracks && tracks[0] && tracks[0].own; box.textContent = '';
+  box.append(el('h2', {textContent:'Audio language'}));
+  function row(text, on, t){ var b = el('button', {className:'btn' + (on ? ' on' : ''), textContent:text, onclick:function(){ chooseLanguage(t); $('lang').focus(); }}); if (on) b.setAttribute('aria-current', 'true'); box.append(b); }
+  if (noTool) box.append(el('p', {textContent:'To choose a language here, install ffmpeg on the server computer and restart the server.' + (LOCKED_TV ? '' : ' The VLC button at the top also lets you choose.')}));
+  else {
+    if (!native) row('Original', !version, null);
+    tracks.forEach(function(t){ row(t.name, native ? t.own.enabled : version && version.name === t.name, t); });
+  }
+  box.append(el('button', {className:'btn', textContent:'Close', onclick:function(){ closeLanguages(); $('lang').focus(); }}));
+  box.hidden = false; wake(); (box.querySelector('.on') || box.querySelector('button')).focus();
+}
+function closeLanguages(){ $('langs').hidden = true; wake(); }
+$('lang').onclick = openLanguages;
 function tell(leaving){          // remember the position on the server, for every device
   if (!film || !shown || !isFinite(film.duration) || !film.currentTime) return;
   var now = film.currentTime, len = film.duration, keep = now > 20 && now < len - Math.min(60, len * .05); sent = now;
@@ -1201,7 +1474,7 @@ function trouble(){
   $('trouble').hidden = false; wake(); (LOCKED_TV ? $('back') : $('vlc')).focus();
 }
 function ended(){
-  tell(); var n = list_[list_.indexOf(shown) + 1], s = 8; wake(); if (!n) return;
+  tell(); closeLanguages(); var n = list_[list_.indexOf(shown) + 1], s = 8; if (!n) return;
   function text(){ $('uptext').textContent = 'Next: ' + nice(n.name) + ' in ' + s; }
   text(); $('upnext').hidden = false; $('upgo').focus(); clearInterval(count_);
   count_ = setInterval(function(){ if (--s < 1) step(1); else text(); }, 1000);
@@ -1230,7 +1503,7 @@ document.addEventListener('fullscreenchange', function(){
 function wake(){
   $('cinema').classList.remove('idle'); clearTimeout(idle);
   idle = setTimeout(function(){
-    if (shown && (!film || !film.paused) && $('trouble').hidden && $('upnext').hidden && !$('fseek').held) $('cinema').classList.add('idle');
+    if (shown && (!film || !film.paused) && $('trouble').hidden && $('upnext').hidden && $('langs').hidden && !$('fseek').held) $('cinema').classList.add('idle');
   }, 3500);
 }
 function jump(s){ if (film && isFinite(film.duration)) { film.currentTime = Math.max(0, Math.min(film.duration - 1, film.currentTime + s)); wake(); } }
@@ -1257,7 +1530,8 @@ $('stage').addEventListener('touchend', function(e){
   if (shown && shown.kind === 'image' && Math.abs(d) > 50) step(d < 0 ? 1 : -1);
 });
 $('stage').onclick = function(){          // a tap shows or hides the buttons; a mouse click pauses
-  if (Date.now() - touched < 800) { if ($('cinema').classList.contains('idle')) wake(); else $('cinema').classList.add('idle'); }
+  if (!$('langs').hidden) closeLanguages();
+  else if (Date.now() - touched < 800) { if ($('cinema').classList.contains('idle')) wake(); else $('cinema').classList.add('idle'); }
   else if (film) toggle(film);
 };
 $('stage').ondblclick = function(){ if (Date.now() - touched > 800 && !tv) fullscreen(!inFull()); };
@@ -1292,7 +1566,7 @@ function enter(part){
 function move(dir){
   var a = document.activeElement, part = ['main','music','nav'].filter(function(p){ return $(p).contains(a); })[0];
   if (!$('login').hidden) return focusOn(a === document.body ? $('pin') : nearest($('login'), dir));
-  if (!$('cinema').hidden) return $('cinema').contains(a) ? focusOn(nearest($('upnext').hidden ? $('cinema') : $('upnext'), dir)) : $('back').focus();
+  if (!$('cinema').hidden) return $('cinema').contains(a) ? focusOn(nearest(!$('langs').hidden ? $('langs') : $('upnext').hidden ? $('cinema') : $('upnext'), dir)) : $('back').focus();
   if (!part) return enter('main');
   if (part === 'main') lastMain = a;
   var n = nearest($(part), dir); if (n) return focusOn(n);
@@ -1313,14 +1587,15 @@ addEventListener('keydown', function(e){
   if ((k === 412 || k === 417) && film) { jump(k === 412 ? -30 : 30); return; }
   // Back: Samsung 10009, LG 461, Escape on a keyboard
   if (k === 10009 || k === 461 || k === 27) {
-    if (screen_) { e.preventDefault(); if (k === 27 && !tv && inFull()) return; leave(); }
+    if (screen_ && !$('langs').hidden) { e.preventDefault(); closeLanguages(); $('lang').focus(); }
+    else if (screen_) { e.preventDefault(); if (k === 27 && !tv && inFull()) return; leave(); }
     else if (k !== 27 && page !== 'home') { e.preventDefault(); history.back(); }
     return;
   }
   if (screen_) {
     var hiddenBar = $('cinema').classList.contains('idle'); if (dir || k === 13 || k === 32) { root.classList.add('keys'); wake(); }
     if (shown.kind === 'image') { if (dir === 'left' || dir === 'right') { e.preventDefault(); step(dir === 'left' ? -1 : 1); } else if (dir) { e.preventDefault(); move(dir); } return; }
-    if ($('upnext').hidden && $('trouble').hidden) {
+    if ($('upnext').hidden && $('trouble').hidden && $('langs').hidden) {
       if (k === 32 && a.tagName !== 'BUTTON' || (k === 13 || k === 32) && (hiddenBar || a === $('fseek') || a === document.body)) { e.preventDefault(); toggle(film); return; }
       if (k === 70) { fullscreen(!inFull()); return; }
       if (k === 77) { $('mute').click(); return; }
